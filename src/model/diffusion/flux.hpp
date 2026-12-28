@@ -1,7 +1,9 @@
 #ifndef __SD_MODEL_DIFFUSION_FLUX_HPP__
 #define __SD_MODEL_DIFFUSION_FLUX_HPP__
 
+#include <atomic>
 #include <cinttypes>
+#include <cstdlib>
 #include <memory>
 #include <vector>
 #include "core/ggml_extend_backend.h"
@@ -9,6 +11,7 @@
 #include "core/pe_cache.h"
 
 #include "core/util.h"
+#include "core/vega_flux_ops.h"
 #include "model/adapter/pulid.hpp"
 #include "model/common/rope.hpp"
 #include "model/diffusion/dit.hpp"
@@ -225,6 +228,8 @@ namespace Flux {
         }
 
     public:
+        ggml_tensor* scale_tensor() { return params["scale"]; }
+
         RMSNorm(int64_t hidden_size,
                 float eps = 1e-06f)
             : hidden_size(hidden_size),
@@ -240,6 +245,10 @@ namespace Flux {
 
     struct QKNorm : public GGMLBlock {
     public:
+        ggml_tensor* scale_tensor(const char* name) {
+            return std::dynamic_pointer_cast<RMSNorm>(blocks[name])->scale_tensor();
+        }
+
         QKNorm(int64_t dim) {
             blocks["query_norm"] = std::shared_ptr<GGMLBlock>(new RMSNorm(dim));
             blocks["key_norm"]   = std::shared_ptr<GGMLBlock>(new RMSNorm(dim));
@@ -264,9 +273,21 @@ namespace Flux {
         }
     };
 
+    // nullptr for anything but a plain Linear.
+    __STATIC_INLINE__ ggml_tensor* plain_weight(const std::shared_ptr<GGMLBlock>& block) {
+        auto linear = std::dynamic_pointer_cast<Linear>(block);
+        return linear ? linear->plain_weight() : nullptr;
+    }
+
     struct SelfAttention : public GGMLBlock {
     public:
         int64_t num_heads;
+
+        ggml_tensor* linear_weight(const char* name) { return plain_weight(blocks[name]); }
+
+        ggml_tensor* norm_scale(const char* name) {
+            return std::dynamic_pointer_cast<QKNorm>(blocks["norm"])->scale_tensor(name);
+        }
 
     public:
         SelfAttention(int64_t dim,
@@ -322,6 +343,8 @@ namespace Flux {
         bool use_mlp_silu_act;
 
     public:
+        ggml_tensor* linear_weight(const char* name) { return use_mlp_silu_act ? plain_weight(blocks[name]) : nullptr; }
+
         MLP(int64_t hidden_size, int64_t intermediate_size, bool use_mlp_silu_act = false, bool bias = false)
             : use_mlp_silu_act(use_mlp_silu_act) {
             int64_t mlp_mult_factor = use_mlp_silu_act ? 2 : 1;
@@ -428,11 +451,50 @@ namespace Flux {
         return ggml_ext_modulate(ctx, x, shift, scale);
     }
 
+#ifndef SD_USE_UPSTREAM_GGML
+    // Fused FLUX.2 block for gfx900-class GPUs; nullptr when the backend or the weights do not fit.
+    __STATIC_INLINE__ ggml_tensor* vega_flux_op(GGMLRunnerContext* ctx, SDVegaFluxKind kind, int64_t n_txt, const std::vector<ggml_tensor*>& inputs) {
+        for (auto* input : inputs) {
+            if (input == nullptr)
+                return nullptr;
+        }
+        SDVegaFluxParams attributes = {kind, static_cast<int32_t>(n_txt)};
+        auto out                    = ggml_ext_op_create(ctx->ggml_ctx, sd_ggml_vega_flux_op(), inputs.data(), static_cast<int>(inputs.size()), &attributes);
+        return out && ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
+    }
+
+    // Contiguous [dim, 1, 3 * k] tensor behind the shift, scale and gate views.
+    __STATIC_INLINE__ ggml_tensor* modulation_tensor(const std::vector<ModulationOut>& mods) {
+        return mods.empty() || !mods[0].shift || mods[0].shift->view_offs != 0 ? nullptr : mods[0].shift->view_src;
+    }
+#endif
+
     struct DoubleStreamBlock : public GGMLBlock {
         bool prune_mod;
         int idx = 0;
 
     public:
+#ifndef SD_USE_UPSTREAM_GGML
+        // x: [n_txt_token + n_img_token, hidden_size], text first
+        ggml_tensor* forward_vega(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t n_txt, ggml_tensor* pe, ggml_tensor* txt_mod, ggml_tensor* img_mod) {
+            auto txt_attn = std::dynamic_pointer_cast<SelfAttention>(blocks["txt_attn"]);
+            auto img_attn = std::dynamic_pointer_cast<SelfAttention>(blocks["img_attn"]);
+            auto txt_mlp  = std::dynamic_pointer_cast<MLP>(blocks["txt_mlp"]);
+            auto img_mlp  = std::dynamic_pointer_cast<MLP>(blocks["img_mlp"]);
+            if (!txt_mlp || !img_mlp)
+                return nullptr;
+            auto g          = ctx->ggml_ctx;
+            auto txt_scales = ggml_concat(g, txt_attn->norm_scale("query_norm"), txt_attn->norm_scale("key_norm"), 0);
+            auto img_scales = ggml_concat(g, img_attn->norm_scale("query_norm"), img_attn->norm_scale("key_norm"), 0);
+            x               = vega_flux_op(ctx, SD_VEGA_FLUX_DOUBLE_ATTN, n_txt,
+                                           {x, txt_mod, img_mod, pe, txt_attn->linear_weight("qkv"), img_attn->linear_weight("qkv"),
+                                            txt_attn->linear_weight("proj"), img_attn->linear_weight("proj"), ggml_concat(g, txt_scales, img_scales, 0)});
+            return vega_flux_op(ctx, SD_VEGA_FLUX_DOUBLE_MLP, n_txt,
+                                {x, txt_mod, img_mod, txt_mlp->linear_weight("0"), img_mlp->linear_weight("0"),
+                                 txt_mlp->linear_weight("2"), img_mlp->linear_weight("2")});
+        }
+#endif
+
         DoubleStreamBlock(int64_t hidden_size,
                           int64_t num_heads,
                           float mlp_ratio,
@@ -594,6 +656,17 @@ namespace Flux {
 
     struct SingleStreamBlock : public GGMLBlock {
     public:
+#ifndef SD_USE_UPSTREAM_GGML
+        ggml_tensor* forward_vega(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, ggml_tensor* mod) {
+            if (!use_mlp_silu_act || use_yak_mlp)
+                return nullptr;
+            auto norm = std::dynamic_pointer_cast<QKNorm>(blocks["norm"]);
+            return vega_flux_op(ctx, SD_VEGA_FLUX_SINGLE, 0,
+                                {x, mod, pe, plain_weight(blocks["linear1"]), plain_weight(blocks["linear2"]),
+                                 norm->scale_tensor("query_norm"), norm->scale_tensor("key_norm")});
+        }
+
+#endif
         int64_t num_heads;
         int64_t hidden_size;
         int64_t mlp_hidden_dim;
@@ -1004,6 +1077,61 @@ namespace Flux {
             }
         }
 
+#ifndef SD_USE_UPSTREAM_GGML
+        // All blocks through the fused kernels, or nullptr if any of them does not fit.
+        ggml_tensor* forward_blocks_vega(GGMLRunnerContext* ctx,
+                                         ggml_tensor* img,
+                                         ggml_tensor* txt,
+                                         ggml_tensor* pe,
+                                         const std::vector<ModulationOut>& img_mods,
+                                         const std::vector<ModulationOut>& txt_mods,
+                                         const std::vector<ModulationOut>& single_mods) {
+            if (!config.share_modulation || config.hidden_size != 3072 || config.num_heads != 24 || img->ne[2] != 1 || img->ne[3] != 1 ||
+                ctx->weight_adapter || ctx->backend == nullptr || !sd_backend_is(ctx->backend, "ROCm"))
+                return nullptr;
+            // [VEGA] выключено переменной окружения: молча идём обычным путём
+            for (const char* name : {"SD_VEGA", "SD_VEGA_FLUX"}) {
+                const char* value = std::getenv(name);
+                if (value && std::atoi(value) == 0)
+                    return nullptr;
+            }
+            const auto warn_once = [](const std::string& name) {
+                static std::atomic<bool> warned{false};
+                if (!warned.exchange(true))
+                    LOG_WARN("[VEGA] %s: слитые ядра не подходят, считаю обычным путём", name.c_str());
+            };
+            sd_ggml_register_extensions(ctx->backend);
+            auto img_mod        = modulation_tensor(img_mods);
+            auto txt_mod        = modulation_tensor(txt_mods);
+            auto single_mod     = modulation_tensor(single_mods);
+            const int64_t n_txt = txt->ne[1];
+            auto x              = ggml_concat(ctx->ggml_ctx, txt, img, 1);
+            // Graph cuts are marked only once every block is known to fit.
+            std::vector<std::pair<ggml_tensor*, std::string>> cuts;
+            for (int i = 0; i < config.depth; i++) {
+                const auto name = "double_blocks." + std::to_string(i);
+                x               = std::dynamic_pointer_cast<DoubleStreamBlock>(blocks[name])->forward_vega(ctx, x, n_txt, pe, txt_mod, img_mod);
+                if (!x) {
+                    warn_once(name);
+                    return nullptr;
+                }
+                cuts.push_back({x, "flux." + name});
+            }
+            for (int i = 0; i < config.depth_single_blocks; i++) {
+                const auto name = "single_blocks." + std::to_string(i);
+                x               = std::dynamic_pointer_cast<SingleStreamBlock>(blocks[name])->forward_vega(ctx, x, pe, single_mod);
+                if (!x) {
+                    warn_once(name);
+                    return nullptr;
+                }
+                cuts.push_back({x, "flux." + name});
+            }
+            for (auto& cut : cuts)
+                sd::ggml_graph_cut::mark_graph_cut(cut.first, cut.second, "txt_img");
+            return x;
+        }
+#endif
+
         ggml_tensor* forward_orig(GGMLRunnerContext* ctx,
                                   ggml_tensor* img,
                                   ggml_tensor* txt,
@@ -1104,7 +1232,15 @@ namespace Flux {
             const bool pulid_run = pulid_active && skip_layers.empty();
             int ca_idx           = 0;
 
-            for (int i = 0; i < config.depth; i++) {
+            ggml_tensor* txt_img = nullptr;
+#ifndef SD_USE_UPSTREAM_GGML
+            if (skip_layers.empty() && !pulid_active && !image_processor && !txt_img_mask && !config.is_chroma)
+                txt_img = forward_blocks_vega(ctx, img, txt, pe, ds_img_mods, ds_txt_mods, ss_mods);
+#endif
+            const int n_double = txt_img ? 0 : config.depth;
+            const int n_single = txt_img ? 0 : config.depth_single_blocks;
+
+            for (int i = 0; i < n_double; i++) {
                 if (skip_layers.size() > 0 && std::find(skip_layers.begin(), skip_layers.end(), i) != skip_layers.end()) {
                     continue;
                 }
@@ -1131,9 +1267,10 @@ namespace Flux {
                 }
             }
 
-            auto txt_img            = ggml_concat(ctx->ggml_ctx, txt, img, 1);  // [N, n_txt_token + n_img_token, hidden_size]
+            if (!txt_img)
+                txt_img = ggml_concat(ctx->ggml_ctx, txt, img, 1);  // [N, n_txt_token + n_img_token, hidden_size]
             const int64_t n_txt_tok = txt->ne[1];
-            for (int i = 0; i < config.depth_single_blocks; i++) {
+            for (int i = 0; i < n_single; i++) {
                 if (skip_layers.size() > 0 && std::find(skip_layers.begin(), skip_layers.end(), i + config.depth) != skip_layers.end()) {
                     continue;
                 }

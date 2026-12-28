@@ -187,6 +187,10 @@ struct LLMEmbedder : public Conditioner {
         }
     }
 
+    void keep_token_table_in_file(const ModelLoader& loader, std::map<std::string, ggml_tensor*>& tensors) override {
+        llm->keep_token_table_in_file(loader, tensors, "text_encoders.llm");
+    }
+
     void get_param_tensor_ops(std::map<ggml_tensor*, enum ggml_op>& tensor_ops) override {
         llm->get_param_tensor_ops(tensor_ops);
     }
@@ -1275,7 +1279,11 @@ struct LLMEmbedder : public Conditioner {
             prompt += "<|im_end|>\n<|im_start|>assistant\n";
         } else if (version == VERSION_FLUX2_KLEIN) {
             prompt_template_encode_start_idx = 0;
-            min_length                       = 512;
+            // [VEGA] SD_KLEIN_PAD: до скольких токенов добивать промпт. Модель обучена на 512, меньше быстрее, но портятся лица.
+            const char* pad_env   = std::getenv("SD_KLEIN_PAD");
+            const char* nopad_env = std::getenv("SD_KLEIN_NOPAD");
+            const bool nopad      = nopad_env != nullptr && std::atoi(nopad_env) != 0;
+            min_length            = pad_env != nullptr ? std::clamp(std::atoi(pad_env), 0, 512) : (nopad ? 0 : 512);
             out_layers                       = {9, 18, 27};
 
             prompt = system_prefix("<|im_start|>user\n");

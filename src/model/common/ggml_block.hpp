@@ -153,6 +153,12 @@ public:
         force_prec_f32 = force_prec_f32_;
     }
 
+    // Weight of a plain linear layer without bias or scale; nullptr otherwise.
+    ggml_tensor* plain_weight() const {
+        auto it = params.find("weight");
+        return bias || has_weight_scale || w4_convrot_kind || it == params.end() ? nullptr : it->second;
+    }
+
     bool has_quantized_weight() const {
         auto it = params.find("weight");
         return it != params.end() && it->second != nullptr && ggml_is_quantized(it->second->type);

@@ -19,6 +19,7 @@
 struct GGMLRunner;
 enum class SDAttentionType;
 struct WeightAdapter;
+class ModelLoader;
 
 namespace sd {
     struct TextualInversion;
@@ -123,6 +124,8 @@ public:
     virtual SDCondition get_learned_condition(int n_threads,
                                               const ConditionerParams& conditioner_params) = 0;
     virtual void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors)           = 0;
+    // Drops the token table from the weights to load when its rows can be read from the file.
+    virtual void keep_token_table_in_file(const ModelLoader& loader, std::map<std::string, ggml_tensor*>& tensors) {}
     virtual void get_param_tensor_ops(std::map<ggml_tensor*, enum ggml_op>& tensor_ops) {}
     virtual void set_max_graph_vram_bytes(size_t max_vram_bytes) {}
     virtual void set_runtime_backends(const std::vector<ggml_backend_t>& backends) {}

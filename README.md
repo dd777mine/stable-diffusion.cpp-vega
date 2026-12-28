@@ -1,181 +1,136 @@
-<p align="center">
-  <img src="./assets/logo.png" width="360">
-</p>
+# stable-diffusion.cpp for AMD Vega APUs
 
-<h1 align="center">stable-diffusion.cpp</h1>
+A fork of [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) with hand-written GPU kernels that make
+**FLUX.2 klein 4B** usable on the integrated Vega graphics of older Ryzen chips.
 
-<p align="center">
-  <b>Run diffusion models fast, on any GPU, even with 4 GB of VRAM or less.</b><br>
-  Pure C/C++ · No Python · CUDA / Vulkan / Metal / SYCL / OpenCL / CPU
-</p>
+A 512x512 picture (4 steps) takes about **18 seconds** on a Ryzen 7 5700U with Vega 8, no discrete GPU involved.
 
-<p align="center">
-  <a href="https://github.com/leejet/stable-diffusion.cpp/stargazers"><img src="https://img.shields.io/github/stars/leejet/stable-diffusion.cpp?style=flat" alt="Stars"></a>
-  <a href="https://github.com/leejet/stable-diffusion.cpp/releases"><img src="https://img.shields.io/github/v/release/leejet/stable-diffusion.cpp" alt="Release"></a>
-  <a href="https://github.com/leejet/stable-diffusion.cpp/releases"><img src="https://img.shields.io/github/downloads/leejet/stable-diffusion.cpp/total" alt="Downloads"></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/github/license/leejet/stable-diffusion.cpp" alt="License"></a>
-</p>
+![Four pictures generated on a Vega 8](assets/vega/examples.jpg)
 
-<p align="center">
-  <a href="https://trendshift.io/repositories/9714" target="_blank"><img src="https://trendshift.io/api/badge/repositories/9714" alt="leejet%2Fstable-diffusion.cpp | Trendshift" width="250" height="55"/></a>
-</p>
+*Generated on the Vega 8: FLUX.2 klein 4B Q2_K, 4 steps, 512x768 and 768x512, 26–32 s each.*
 
-<p align="center">
-  <img src="./assets/demo.webp" width="800" alt="Generating an image in the Web UI with Krea 2 Turbo, then turning it into a video from the command line with MiniMax-H3"><br>
-  <sub>Both the Web UI and the CLI can generate images and videos. This demo shows one of each; video generation is sped up.</sub>
-</p>
+## Speed
 
-## Why stable-diffusion.cpp
+Ryzen 7 5700U (Vega 8, gfx90c), 25 W limit, ROCm 6.3.4, 512x512, 4 steps.
 
-- 💾 **Low VRAM**: run large models on 4 GB of VRAM or less, with no manual
-  tuning.
-- ⚡ **Fast inference**: deeply optimized operators on top of
-  [ggml](https://github.com/ggml-org/ggml), including
-  [SageAttention](./docs/guides/sage_attention.md), INT8 and sparse attention,
-  and fused kernels, plus GEMM and Flash Attention kernels tuned for each GPU
-  vendor.
-- 📦 **Pure C/C++, zero Python**: one binary, download and run. No conda, no
-  gigabytes of pip packages.
-- 🖥️ **Cross-platform**: NVIDIA, AMD, Intel, and Apple GPUs, plus CPU, on Linux,
-  macOS, Windows, and Android.
-- 🚀 **Wide model support**: a broad range of [image, edit, video, and upscale models](#supported-models),
-  with many new releases supported on day 0.
-- 🌐 **Built-in Web UI**, CLI, and C API: generate from the browser or the command
-  line, or embed it in your own app.
+| Setup | Time per picture |
+|---|---:|
+| Upstream build `f8259ea`, `sd-cli`, two pictures per run including model loading, 512-token padding, text encoder in IQ1_S | 63–68 s |
+| This fork, own kernels off (`SD_VEGA=0`), model kept in `sd-server`, 256-token padding | 44 s |
+| This fork, own kernels on, same settings as the line above | **18.3 s** |
 
-## 🔥 News
+So the kernels alone give about **2.4x**. The rest comes from keeping the model loaded, the shorter padding and a different text encoder file.
+The first request after start takes about 28 s, because the model is loaded and the weights are rearranged.
 
-* **2026/12/10** Day-0 support for **[Ideogram 4.6 dev](./docs/models/ideogram4.md#ideogram-46-dev)**
-* **2026/11/11** Day-0 support for **MiniMax-H3-Image**
-* **2026/10/16** Day-0 support for **MOSS-Image-Base / MOSS-Image-SFT**
-* **2026/10/16** Day-0 support for **FLUX.3 Image Klein / Klein Base**
-* **2026/09/20** Day-0 support for **Qwen-Image-2.1**
+| Part | Regular path | Own kernels |
+|---|---:|---:|
+| One FLUX step, 512x512, no padding | 8.5–9.9 s | 3.1 s (first step 5.0 s) |
+| Text encoder, 33 tokens | 0.88–0.91 s | 0.15–0.16 s |
+| FLUX compute buffer | 278 MB | 79 MB |
 
-<details>
-<summary>Earlier news</summary>
+GPU memory in use while serving 512x512: about 3.7 GB (system RAM, as on any APU).
 
-* **2026/08/20** Support for **LTX-2.5**
-* **2026/08/04** Day-1 support for **MiniMax-H3**
-* **2026/06/25** Support for **Krea2**
-* **2026/06/04** Support for **Ideogram4**
-* **2026/05/31** Support for **PiD**
-* **2026/05/27** Support for **Lens**
-* **2026/05/17** Support for **LTX-2.3**
-* **2026/04/11** A brand-new embedded web UI
-* **2026/01/18** Support for **FLUX.2-klein**
-* **2025/12/01** Support for **Z-Image**
-* **2025/11/30** Support for **FLUX.2-dev**
-* **2025/10/13** Support for **Qwen-Image-Edit / Qwen-Image-Edit 2509**
-* **2025/10/12** Support for **Qwen-Image**
-* **2025/09/14** Support for **Wan2.1 Vace**
-* **2025/09/06** Support for **Wan2.1 / Wan2.2**
+## What is different
 
-</details>
+- **FLUX.2 blocks as fused kernels.** Matrix multiplication, norm, rotary embedding, SwiGLU, gate and residual are done in a few passes
+  instead of dozens of separate operations. The inner loops are generated GCN assembly.
+- **The Qwen3-4B text encoder as one operation**, built from the same kernels.
+- **No second copy of the weights.** Q2_K, Q3_K and Q4_K tensors are rearranged in place and keep their size.
+- **The token table can stay on disk**, which saves about 300 MB.
+- **Two crash fixes for gfx900/gfx90c.** rocBLAS in ROCm 6.3.4 crashes on BF16 and some FP16 multiplications there; they now run in FP32.
 
-## Quick Start
+Numerical check against the regular path: one full FLUX step differs by 0.74 % (relative RMS). In side-by-side tests we saw no quality
+difference between the kernels being on and off.
 
-**1. Get the executables.** Download a pre-built binary from the
-[releases page](https://github.com/leejet/stable-diffusion.cpp/releases), or
-[build from source](./docs/build.md).
+## Limits
 
-**2. Download a model.** Pick one from the [model guides](./docs/models/README.md).
-For a first test, save Stable Diffusion 1.5 under `models/checkpoints/`:
+- Tested on **one machine only**: Ryzen 7 5700U, Vega 8 (gfx90c running as gfx900), Linux, ROCm 6.3.4. The code also accepts gfx900, gfx902 and
+  gfx909, but nobody has tried them.
+- The kernels cover **FLUX.2 klein 4B** and **Qwen3-4B** in Q2_K, Q3_K and Q4_K. Any other model runs on the regular upstream path.
+- LoRA and HIP graphs have not been tested with the kernels. Keep `GGML_CUDA_DISABLE_GRAPHS=1`.
+- Decoding became slower (1.7 s instead of 1.0 s) because of the FP16 crash fix.
+- Comments and messages in the new code are in Russian.
+
+## Build
+
+You need Linux with the `amdgpu` driver and Docker.
 
 ```sh
-mkdir -p models/checkpoints
-curl -L -o models/checkpoints/v1-5-pruned-emaonly.safetensors https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/resolve/main/v1-5-pruned-emaonly.safetensors
+git clone --recursive https://github.com/dd777mine/stable-diffusion.cpp-vega
+cd stable-diffusion.cpp-vega
+docker build -t sd-vega -f docker/Dockerfile.vega docker
+
+docker run --rm -v "$PWD:/src" -w /src sd-vega sh -c '
+  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=/opt/rocm/bin/hipcc -DCMAKE_CXX_COMPILER=/opt/rocm/bin/hipcc \
+    -DSD_HIPBLAS=ON -DGPU_TARGETS="gfx900;gfx90c" -DAMDGPU_TARGETS="gfx900;gfx90c" \
+    -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON &&
+  ninja -C build sd-cli sd-server'
 ```
 
-**3. Generate.**
+After editing headers in `src/core/cuda/vega/`, delete `build/src/core/cuda/CMakeFiles/sd-hip.dir/vega_*` before building:
+the build does not track header changes for HIP files.
 
-Run these from the directory that contains the executables.
+## Models
 
-Web UI: start the server, then open <http://127.0.0.1:8368/>.
+Put these files into `models/`:
+
+| File | Size |
+|---|---:|
+| [flux-2-klein-4b-Q2_K.gguf](https://huggingface.co/unsloth/FLUX.2-klein-4B-GGUF/resolve/main/flux-2-klein-4b-Q2_K.gguf) | 1.8 GB |
+| [Qwen3-4B-Q2_K.gguf](https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q2_K.gguf) | 1.7 GB |
+| [taef2.safetensors](https://huggingface.co/madebyollin/taef2/resolve/main/taef2.safetensors) | 11 MB |
+
+The models have their own licenses; check them on their pages.
+
+## Run
+
+`sd-server` keeps the model loaded, so every request after the first one is fast:
 
 ```sh
-./sd-server --model-dir models
+docker run --rm -p 127.0.0.1:1234:1234 --ipc=host \
+  --device=/dev/kfd --device=/dev/dri --group-add video --group-add render \
+  -e HSA_OVERRIDE_GFX_VERSION=9.0.0 -e HSA_ENABLE_SDMA=0 -e GPU_MAX_ALLOC_PERCENT=100 \
+  -e GGML_CUDA_DISABLE_GRAPHS=1 -e SD_KLEIN_PAD=256 -e SD_TOKEN_TABLE_FILE=1 \
+  -v "$PWD:/src" -w /src sd-vega \
+  build/bin/sd-server -l 0.0.0.0 --listen-port 1234 --mmap \
+    --diffusion-model models/flux-2-klein-4b-Q2_K.gguf \
+    --llm models/Qwen3-4B-Q2_K.gguf \
+    --taesd models/taef2.safetensors
 ```
-
-Choose **SD 1.x** in **Recipe**, select the checkpoint, click **Load models**,
-enter a prompt, and click **Generate**. See the
-[Web UI guide](./examples/server/README.md#web-ui) for the full workflow.
-
-CLI: generate an image with one command.
 
 ```sh
-./sd-cli -m models/checkpoints/v1-5-pruned-emaonly.safetensors -p "a lovely cat"
+curl -s http://127.0.0.1:1234/sdapi/v1/txt2img -H 'Content-Type: application/json' -d '{
+  "prompt": "Realistic photo of a red two door sports car on a winding mountain road, low front three quarter angle, golden morning light",
+  "width": 512, "height": 512, "steps": 4, "cfg_scale": 1.0, "seed": 1
+}' | python3 -c 'import sys,json,base64; open("out.png","wb").write(base64.b64decode(json.load(sys.stdin)["images"][0]))'
 ```
 
-On Windows, use `.\sd-server.exe` / `.\sd-cli.exe` and `curl.exe`. Run `sd-cli --help`
-for all options, or see the [CLI guide](./examples/cli/README.md). To speed up
-generation or reduce memory usage, see the
-[performance guide](./docs/guides/performance.md).
+Write detailed prompts (100–180 tokens): describe the face, hands, clothes, background and light.
+With short prompts small faces often come out blurry; more steps did not help in our tests.
 
-> [!NOTE]
-> This project is under active development. The API and command-line options may
-> change between releases.
+## Switches
 
-## Supported Models
+| Variable | Default | Meaning |
+|---|---|---|
+| `SD_VEGA=0` | on | turn off all own kernels |
+| `SD_VEGA_FLUX=0` | on | turn off only the FLUX kernels |
+| `SD_VEGA_QWEN=0` | on | turn off only the text encoder kernels |
+| `SD_VEGA_PROF=1` | off | print the time spent in each kernel on exit |
+| `SD_KLEIN_PAD=N` | 512 | pad the prompt to N tokens; 256 is faster and looks the same, below that faces get worse |
+| `SD_TOKEN_TABLE_FILE=1` | off | read the token table from the model file instead of loading it |
 
-| Category | Models |
-| --- | --- |
-| **Image** | [SD1.x/SD2.x](./docs/models/sd.md) · [SDXL](./docs/models/sd.md) · [SD3/SD3.5](./docs/models/sd3.md) · [FLUX.1](./docs/models/flux.md) · [FLUX.2](./docs/models/flux2.md) · [FLUX.3 Klein](./docs/models/flux3.md) · [Qwen Image](./docs/models/qwen_image.md) · [Qwen Image 2.1](./docs/models/qwen_image_2.1.md) · [Z-Image](./docs/models/z_image.md) · [MiniMax-H3-Image](./docs/models/minimax_h3_image.md) · [Krea2](./docs/models/krea2.md) · [MOSS-Image](./docs/models/moss_image.md) · [Anima](./docs/models/anima.md) · [Ideogram 4 / 4.6](./docs/models/ideogram4.md) · [Chroma](./docs/models/chroma.md) · [HiDream-O1](./docs/models/hidream_o1_image.md) · [Z-Image L2P](./docs/models/z_image_l2p.md) · [Distilled SD](./docs/models/distilled_sd.md) · [Chroma1-Radiance](./docs/models/chroma_radiance.md) · [Fibo 2.0](./docs/models/fibo2.md) · [Lens](./docs/models/lens.md) · [PiD](./docs/models/pid.md) · [LongCat Image](./docs/models/longcat_image.md) · [MiniT2I](./docs/models/minit2i.md) · [P-H3-Image](./docs/models/p_h3_image.md) · [SenseNova U1.5](./docs/models/sensenova_u1.md) · [Ovis-Image](./docs/models/ovis_image.md) · [ERNIE-Image](./docs/models/ernie_image.md) · [Boogu Image](./docs/models/boogu_image.md) · [Mage-Flow](./docs/models/mage_flow.md) · [SeFi-Image](./docs/models/sefi_image.md) · [LLaDA-Image](./docs/models/llada_image.md) · [Ming-Image Design](./docs/models/ming_image.md) · [PixArt](./docs/models/pixart.md) · [Iris-3B](./docs/models/iris.md) · [Nucleus-Image](./docs/models/nucleus_image.md) |
-| **[Image Edit](./docs/guides/edit.md)** | [FLUX.1-Kontext](./docs/models/kontext.md) · [Qwen Image Edit series](./docs/models/qwen_image_edit.md) · [LongCat Image Edit](./docs/models/longcat_image.md) · [Boogu Image Edit](./docs/models/boogu_image.md) · [Mage-Flow-Edit](./docs/models/mage_flow.md#image-editing) · [LLaDA-Image Edit](./docs/models/llada_image.md#image-editing) · [Fibo 2.0 Edit Turbo](./docs/models/fibo2.md#fibo-20-edit-turbo) · [MOSS-Image Edit](./docs/models/moss_image.md#moss-image-edit) |
-| **Video** | [MiniMax-H3](./docs/models/minimax_h3.md) · [Wan2.1/Wan2.2](./docs/models/wan.md) (incl. FastWan2.2 TI2V) · [LTX-2.3/LTX-2.5](./docs/models/ltx2.md) · [HunyuanVideo 1.5](./docs/models/hunyuan_video.md) · [LingBot-Video](./docs/models/lingbot_video.md) |
-| **Upscale & Restore** | [RelayVSR](./docs/models/relay_vsr.md) · [SeedVR2](./docs/models/seedvr2.md) · [ESRGAN / MoSR](./docs/models/esrgan.md) · [Kandinsky ImageSR 2.0 / Flash](./docs/models/kandinsky_imagesr.md) |
-| **Adapters & Tools** | LoRA · LCM/LCM-LoRA · ControlNet (SD 1.5, [Z-Image DGL ControlNet](./docs/models/z_image.md#controlnet)) · [IP-Adapter](./docs/models/ip_adapter.md) · [PhotoMaker](./docs/models/photo_maker.md) · [ADetailer](./docs/models/adetailer.md) · [Textual Inversion](./docs/embeddings.md) · [TAESD](./docs/models/taesd.md) · [Comfy Tatami PBR maps](./docs/models/comfy_tatami.md) |
+## Where the code is
 
-## More Features
+- `src/core/cuda/vega/` — kernels and the assembly generators (`gen_gemm.py`, `gen_attn.py`)
+- `src/core/cuda/vega_flux.cu`, `vega_qwen.cu` — launching the kernels
+- `src/core/vega_flux_ops.*`, `vega_qwen_ops.*` — the fused graph operations
+- `ggml/src/ggml-cuda/vega-packed.*`, `mm.cu` — tracking of rearranged weights and the crash fixes
 
-- **Backends and platforms**: CPU (AVX/AVX2/AVX512), CUDA, Vulkan, Metal, OpenCL,
-  and SYCL, on Linux, macOS, Windows, and Android (via Termux or
-  [Local Diffusion](https://github.com/rmatif/Local-Diffusion)). See
-  [backend selection](./docs/guides/backend.md).
-- **Multi-GPU and remote devices**: split a model across GPUs with
-  [layer or row split](./docs/guides/backend.md#multiple-devices-per-module-layer-split),
-  or run components on other machines over [RPC](./docs/guides/rpc.md).
-- **Weight formats**: PyTorch checkpoint (`.ckpt`/`.pth`/`.pt`), Safetensors, and
-  GGUF, with quantization on load or
-  [conversion to GGUF](./docs/guides/quantization_and_gguf.md), including
-  [imatrix quantization](./docs/guides/imatrix.md). ComfyUI
-  [INT8 convrot and INT4 checkpoints](./docs/guides/int8_convrot.md) load directly
-  and run on native INT8/INT4 kernels.
-- **Generation**: negative prompts, webui-style token weighting,
-  [images in prompts](./docs/guides/prompt_images.md), hires fix, VAE tiling, and a wide
-  range of [samplers and schedulers](./docs/guides/sampling.md).
-- **Inference caching**: [UCache, EasyCache, DBCache, TaylorSeer, Cache-DiT, and
-  Spectrum](./docs/guides/caching.md) skip redundant computation across steps.
-- **Reproducible outputs**: every image and video embeds the exact program and
-  seed that produced it, so results can be rerun. Images also carry
-  WebUI-compatible parameters, and `--rng cuda` (default) / `--rng cpu` match the
-  stable-diffusion-webui and ComfyUI RNGs. See
-  [generation metadata](./docs/guides/generation_metadata.md).
-- **Server APIs**: [OpenAI-compatible and stable-diffusion-webui-compatible
-  APIs](./examples/server/api.md), plus a native API, so many existing clients
-  can connect directly. A [Docker image](./docs/docker.md) is also available.
-- **Scripting**: [DGL generation scripts](./docs/dgl.md) for custom pipelines.
+The first commit is the untouched upstream snapshot, so `git diff` against it shows every change.
 
-## Documentation
+## Credits and license
 
-Browse the [documentation index](./docs/README.md) or jump to a topic:
-
-- [Getting started: build, Docker, CLI, and server](./docs/README.md#get-started)
-- [Models and components](./docs/models/README.md)
-- [Generation and inputs](./docs/README.md#generation-and-inputs)
-- [Devices and performance](./docs/README.md#devices-and-performance)
-- [Performance and memory tuning](./docs/guides/performance.md)
-- [Weights and quantization](./docs/README.md#weights-and-quantization)
-- [Troubleshooting](./docs/troubleshooting.md)
-- [Development and contributing](./docs/README.md#development)
-
-## Contributors
-
-Thank you to all the people who have already contributed to stable-diffusion.cpp!
-
-[![Contributors](https://contrib.rocks/image?repo=leejet/stable-diffusion.cpp)](https://github.com/leejet/stable-diffusion.cpp/graphs/contributors)
-
-## Star History
-
-If stable-diffusion.cpp is useful to you, a ⭐ helps others discover it.
-
-[![Star History Chart](https://api.star-history.com/svg?repos=leejet/stable-diffusion.cpp&type=Date)](https://star-history.com/#leejet/stable-diffusion.cpp&Date)
+Based on [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) by leejet and contributors and on
+[ggml](https://github.com/ggml-org/ggml). MIT license, see [LICENSE](LICENSE). The original README is in [README.upstream.md](README.upstream.md).
+The new code was written with the help of Claude.

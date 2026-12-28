@@ -119,6 +119,7 @@ namespace sd::dgl::models {
         std::map<ggml_tensor*, enum ggml_op> tensor_ops;
         model->get_param_tensors(group_tensors);
         if constexpr (std::is_base_of_v<Conditioner, T>) {
+            model->keep_token_table_in_file(model_.model_weights->loader(), group_tensors);
             model->get_param_tensor_ops(tensor_ops);
         }
         ModelManager::ResidencyMode residency_mode =

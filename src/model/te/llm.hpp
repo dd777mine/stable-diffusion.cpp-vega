@@ -26,7 +26,9 @@
 #include "core/ggml_runner.h"
 #include "core/ggml_tensor_utils.h"
 #include "core/util.h"
+#include "core/vega_qwen_ops.h"
 #include "json.hpp"
+#include "model/te/token_table.h"
 #include "model/common/ggml_block.hpp"
 #include "model/common/rope.hpp"
 #include "model_loader.h"
@@ -500,6 +502,8 @@ namespace LLM {
                    bool add_unit_offset = false)
             : hidden_size(hidden_size), eps(eps), add_unit_offset(add_unit_offset) {}
 
+        ggml_tensor* weight_tensor() { return params["weight"]; }
+
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
             ggml_tensor* w = params["weight"];
             if (ctx->weight_adapter) {
@@ -527,6 +531,10 @@ namespace LLM {
             blocks["gate_proj"] = std::shared_ptr<GGMLBlock>(new Linear(hidden_size, intermediate_size, bias));
             blocks["up_proj"]   = std::shared_ptr<GGMLBlock>(new Linear(hidden_size, intermediate_size, bias));
             blocks["down_proj"] = std::shared_ptr<GGMLBlock>(new Linear(intermediate_size, hidden_size, bias));
+        }
+
+        ggml_tensor* linear_weight(const char* name) {
+            return activation == MLPActivation::SILU ? std::dynamic_pointer_cast<Linear>(blocks[name])->plain_weight() : nullptr;
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
@@ -1608,6 +1616,9 @@ namespace LLM {
             rope_pairs    = static_cast<int>(partial * head_dim / 2.f);
         }
 
+        ggml_tensor* linear_weight(const char* name) { return std::dynamic_pointer_cast<Linear>(blocks[name])->plain_weight(); }
+        ggml_tensor* norm_weight(const char* name) { return std::dynamic_pointer_cast<LLMRMSNorm>(blocks[name])->weight_tensor(); }
+
         // ggml applies theta_i / freq_factors[i], so a huge factor collapses the angle to zero and
         // leaves that pair unrotated. This reproduces transformers' "proportional" RoPE, whose
         // inv_freq is zero-padded past `rope_pairs`, without reordering the head.
@@ -1976,6 +1987,18 @@ namespace LLM {
             }
         }
 
+#ifndef SD_USE_UPSTREAM_GGML
+        // Weights of a plain Qwen3 layer; the caller has already checked the architecture.
+        SDVegaQwenLayer vega_layer() {
+            auto attn = std::dynamic_pointer_cast<Attention>(blocks["self_attn"]);
+            auto mlp  = std::dynamic_pointer_cast<MLP>(blocks["mlp"]);
+            auto norm = [&](const std::string& name) { return std::dynamic_pointer_cast<LLMRMSNorm>(blocks[name])->weight_tensor(); };
+            return {attn->linear_weight("q_proj"), attn->linear_weight("k_proj"), attn->linear_weight("v_proj"), attn->linear_weight("o_proj"),
+                    mlp->linear_weight("gate_proj"), mlp->linear_weight("up_proj"), mlp->linear_weight("down_proj"),
+                    norm("input_layernorm"), norm(pre_ffw_norm_name), attn->norm_weight("q_norm"), attn->norm_weight("k_norm")};
+        }
+#endif
+
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
                              ggml_tensor* input_pos,
@@ -2047,7 +2070,30 @@ namespace LLM {
         LLMConfig config;
         std::string graph_cut_prefix;
 
+#ifndef SD_USE_UPSTREAM_GGML
+        // The whole Qwen3-4B stack as one fused op for gfx900-class GPUs, or nullptr if anything does not fit.
+        ggml_tensor* forward_vega(GGMLRunnerContext* ctx, ggml_tensor* x, const std::set<int>& out_layers) {
+            if (plain_causal_tokens <= 0 || config.arch != LLMArch::QWEN3 || config.hidden_size != 2560 || config.num_heads != 32 || config.num_kv_heads != 8 ||
+                config.rms_norm_eps != 1e-6f || config.rms_norm_add || config.qkv_fused || out_layers.empty() || out_layers.size() > 4 ||
+                *out_layers.begin() < 1 || *out_layers.rbegin() > num_layers || x->ne[2] != 1 || x->ne[3] != 1 ||
+                ctx->weight_adapter || ctx->backend == nullptr || !sd_backend_is(ctx->backend, "ROCm"))
+                return nullptr;
+            sd_ggml_register_extensions(ctx->backend);
+            std::vector<SDVegaQwenLayer> layers;
+            for (int i = 0; i < *out_layers.rbegin(); i++)
+                layers.push_back(std::dynamic_pointer_cast<TransformerBlock>(blocks["layers." + std::to_string(i)])->vega_layer());
+            auto out = sd_ggml_vega_qwen(ctx->ggml_ctx, x, layers, std::vector<int>(out_layers.begin(), out_layers.end()), plain_causal_tokens);
+            return out && ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
+        }
+#endif
+
     public:
+        // Set by the runner: visible tokens of one sequence with positions 0..n-1 and a causal mask
+        // that also hides the trailing padding; 0 for anything else.
+        int plain_causal_tokens = 0;
+        // Set by the runner when the token table stays in the model file.
+        ggml_tensor* token_embeds = nullptr;
+
         TextModel(const LLMConfig& config, const std::string& graph_cut_prefix = "llm.text")
             : num_layers(config.num_layers), config(config), graph_cut_prefix(graph_cut_prefix) {
             blocks["embed_tokens"] = std::shared_ptr<GGMLBlock>(new Embedding(config.vocab_size, config.hidden_size));
@@ -2087,6 +2133,13 @@ namespace LLM {
             if (return_all_hidden_states) {
                 intermediate_outputs.push_back(x);
             }
+
+#ifndef SD_USE_UPSTREAM_GGML
+            if (!return_all_hidden_states && deepstack_image_embeds.empty() && !image_mask && !rope_cos) {
+                if (auto out = forward_vega(ctx, x, out_layers))
+                    return out;
+            }
+#endif
 
             sd::ggml_graph_cut::mark_graph_cut(x, graph_cut_prefix + ".prelude", "x");
             for (int i = 0; i < num_layers; i++) {
@@ -2142,7 +2195,7 @@ namespace LLM {
                              bool return_all_hidden_states = false) {
             // input_ids: [N, n_token]
             // return: [N, n_token, hidden_size]
-            auto x = embed(ctx, input_ids);
+            auto x = token_embeds ? token_embeds : embed(ctx, input_ids);
             x      = splice_image_embeds(ctx, x, image_embeds);
             return forward_embeds(ctx,
                                   x,
@@ -2193,6 +2246,14 @@ namespace LLM {
             return x;
         }
 
+        void set_plain_causal_tokens(int value) {
+            std::dynamic_pointer_cast<TextModel>(blocks["model"])->plain_causal_tokens = value;
+        }
+
+        void set_token_embeds(ggml_tensor* value) {
+            std::dynamic_pointer_cast<TextModel>(blocks["model"])->token_embeds = value;
+        }
+
         ggml_tensor* embed(GGMLRunnerContext* ctx, ggml_tensor* input_ids) {
             auto model = std::dynamic_pointer_cast<TextModel>(blocks["model"]);
             return model->embed(ctx, input_ids);
@@ -2220,6 +2281,8 @@ namespace LLM {
         bool enable_vision;
         LLM model;
 
+        TokenTable token_table;
+        sd::Tensor<float> token_embeds;
         std::vector<int> input_pos_vec;
         std::vector<float> attention_mask_vec;
         std::vector<float> sliding_attention_mask_vec;
@@ -2493,6 +2556,21 @@ namespace LLM {
             model.get_param_tensor_ops(tensor_ops);
         }
 
+        // [VEGA] SD_TOKEN_TABLE_FILE=1: не держать таблицу слов в памяти, строки читать из файла
+        void keep_token_table_in_file(const ModelLoader& loader, std::map<std::string, ggml_tensor*>& tensors, const std::string& prefix) {
+            const char* env        = std::getenv("SD_TOKEN_TABLE_FILE");
+            const std::string name = prefix + ".model.embed_tokens.weight";
+            auto weight            = tensors.find(name);
+            if (env == nullptr || std::atoi(env) == 0 || config.arch != LLMArch::QWEN3 || weight == tensors.end())
+                return;
+            if (!token_table.open(loader, name, weight->second)) {
+                LOG_WARN("[VEGA] таблицу слов нельзя читать из файла, загружаю целиком");
+                return;
+            }
+            LOG_INFO("[VEGA] таблица слов читается из файла, память не занимает: %.0f МиБ", ggml_nbytes(weight->second) / 1048576.0);
+            tensors.erase(weight);
+        }
+
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* input_ids,
                              ggml_tensor* input_pos,
@@ -2660,6 +2738,25 @@ namespace LLM {
                 sliding_attention_mask = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_F32, n_tokens, n_tokens);
                 set_backend_tensor_data(sliding_attention_mask, sliding_attention_mask_vec.data());
             }
+
+            if (token_table.ready())
+                token_embeds = token_table.rows(input_ids_tensor);
+            model.set_token_embeds(token_table.ready() ? make_input(token_embeds) : nullptr);
+
+            int64_t n_visible = n_tokens;
+            while (!attention_mask_tensor.empty() && attention_mask_tensor.numel() == n_tokens * n_tokens && n_visible > 1 &&
+                   attention_mask_tensor.values()[n_tokens * n_tokens - n_tokens + n_visible - 1] < -1e30f)
+                n_visible--;
+            bool plain_causal = !config.bidirectional && input_ids->ne[1] == 1 && static_cast<int64_t>(input_pos_vec.size()) == n_tokens &&
+                                (attention_mask_tensor.empty() || attention_mask_tensor.numel() == n_tokens * n_tokens);
+            for (int64_t i1 = 0; plain_causal && i1 < n_tokens; i1++) {
+                plain_causal = input_pos_vec[i1] == i1;
+                for (int64_t i0 = 0; plain_causal && !attention_mask_tensor.empty() && i0 < n_tokens; i0++) {
+                    const float value = attention_mask_tensor.values()[i1 * n_tokens + i0];
+                    plain_causal      = i0 > i1 || i0 >= n_visible ? value < -1e30f : value == 0.f;
+                }
+            }
+            model.set_plain_causal_tokens(plain_causal ? static_cast<int>(n_visible) : 0);
 
             auto runner_ctx = get_context();
 

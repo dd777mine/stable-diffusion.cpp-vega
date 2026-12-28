@@ -5,6 +5,8 @@
 #include <map>
 #include <mutex>
 
+extern "C" GGML_BACKEND_API void ggml_vega_packed_touch(const void* data, size_t bytes);
+
 namespace sd_hip {
     // Linux SDMA can copy stale data when registered CPU pages migrate during an upload.
     static __global__ void copy_registered(char* dst, const char* src, size_t bytes, bool aligned) {
@@ -125,6 +127,7 @@ namespace sd_hip {
         const bool aligned = ((uintptr_t(src) | uintptr_t(dst)) & (alignof(uint4) - 1)) == 0;
         auto stream        = static_cast<CUDAStream>(context.stream);
         const size_t bytes = ggml_nbytes(&source);
+        ggml_vega_packed_touch(dst, bytes);
         if (!prefetch || !aligned) {
             copy_registered<<<16, 256, 0, stream>>>(dst, src, bytes, aligned);
             return cuda_last_error() == cuda_success;

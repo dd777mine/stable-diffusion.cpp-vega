@@ -1,0 +1,15 @@
+# [VEGA] Build and run image for Vega APUs (gfx90c run as gfx900).
+FROM rocm/dev-ubuntu-24.04:6.3.4
+# Only the gfx900/gfx90c kernels of rocBLAS and hipBLASLt are kept; the rest is several GB.
+RUN apt-get update -qq \
+ && apt-get install -y -qq --no-install-recommends cmake ninja-build hipblas-dev rocblas-dev \
+ && for dir in /opt/rocm/lib/rocblas/library /opt/rocm/lib/hipblaslt/library; do \
+      if [ -d "$dir" ]; then \
+        find "$dir" -type f \
+          ! -name '*gfx900*' \
+          ! -name '*gfx90c*' \
+          ! -name 'TensileLibrary.dat*' \
+          -delete; \
+      fi; \
+    done \
+ && rm -rf /var/lib/apt/lists/*

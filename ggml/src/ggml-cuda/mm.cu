@@ -9,6 +9,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "vega-packed.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -525,6 +526,8 @@ static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_ten
 static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
+    // [VEGA] на gfx900/gfx90c GEMM в rocBLAS падает для BF16 и части размеров F16: в ленивой библиотеке нет файла
+    const bool broken_half_gemm = cc == GGML_CUDA_CC_VEGA || cc == GGML_CUDA_CC_GFX90C;
     ggml_type compute_type = src0->type;
     if (compute_type == GGML_TYPE_F8_E4M3 || compute_type == GGML_TYPE_F8_E5M2) {
         compute_type = bf16_mma_hardware_available(cc) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
@@ -533,10 +536,10 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
             compute_type = GGML_TYPE_BF16;
         }
-    } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
+    } else if (compute_type == GGML_TYPE_F16 && (!fast_fp16_hardware_available(cc) || broken_half_gemm)) {
         compute_type = GGML_TYPE_F32;
     } else if (compute_type == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
-        if (GGML_CUDA_CC_IS_AMD(cc) && src1->ne[1] > 32) {
+        if (GGML_CUDA_CC_IS_AMD(cc) && (src1->ne[1] > 32 || broken_half_gemm)) {
             compute_type = GGML_TYPE_F32;
         }
         if (GGML_CUDA_CC_IS_NVIDIA(cc) && src1->ne[1] > (cc >= GGML_CUDA_CC_VOLTA ? 8 : 128)) {
@@ -629,6 +632,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 
     GGML_ASSERT(src0->type != GGML_TYPE_I8);
+
+    // [VEGA] переложенные веса умеет читать только своё ядро
+    if (ggml_is_quantized(src0->type) && ggml_vega_packed_any(src0->data, ggml_nbytes(src0))) {
+        GGML_ABORT("[VEGA] %s: веса переложены под ядра Vega, обычное умножение невозможно", src0->name);
+    }
 
 #ifdef GGML_CUDA_USE_CUBLASLT_FP8
     if (ggml_get_src_scale(dst, 0) == nullptr && ggml_get_src_scale(dst, 1) == nullptr &&

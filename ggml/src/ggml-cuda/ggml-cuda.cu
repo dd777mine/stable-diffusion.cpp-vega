@@ -1,3 +1,4 @@
+#include "vega-packed.cuh"
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -1239,6 +1240,7 @@ struct ggml_backend_cuda_buffer_context {
 };
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_vega_packed_touch(((ggml_backend_cuda_buffer_context *) buffer->context)->dev_ptr, buffer->size);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     delete ctx;
 }
@@ -1275,6 +1277,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
 }
 
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    ggml_vega_packed_touch((const char *) tensor->data + offset, size);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1283,6 +1286,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 }
 
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_vega_packed_touch((const char *) tensor->data + offset, size);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1299,6 +1303,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 }
 
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    GGML_ASSERT(!ggml_vega_packed_any((const char *) tensor->data + offset, size) && "[VEGA] чтение переложенных весов");
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1308,6 +1313,7 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    ggml_vega_packed_touch((const char *) tensor->data + offset, n_copies == 0 ? 0 : (n_copies - 1)*stride_tensor + size);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1335,6 +1341,7 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 }
 
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    for (size_t i = 0; i < n_tensors; i++) { ggml_vega_packed_touch((const char *) tensors[i]->data + offsets[i], sizes[i]); }
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1385,6 +1392,8 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    GGML_ASSERT(!ggml_vega_packed_any(src->data, ggml_nbytes(src)) && "[VEGA] чтение переложенных весов");
+    ggml_vega_packed_touch(dst->data, ggml_nbytes(dst));
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
@@ -1410,6 +1419,10 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors) {
+    for (size_t i = 0; i < n_tensors; i++) {
+        GGML_ASSERT(!ggml_vega_packed_any(srcs[i]->data, ggml_nbytes(srcs[i])) && "[VEGA] чтение переложенных весов");
+        ggml_vega_packed_touch(dsts[i]->data, ggml_nbytes(dsts[i]));
+    }
     ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     for (size_t i = 0; i < n_tensors; i++) {
@@ -1458,6 +1471,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    ggml_vega_packed_touch(((ggml_backend_cuda_buffer_context *) buffer->context)->dev_ptr, buffer->size);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -2487,6 +2501,7 @@ void ggml_backend_cuda_clear_buffer_cache(ggml_backend_t backend) {
 }
 
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_vega_packed_touch((const char *) tensor->data + offset, size);
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
@@ -2496,6 +2511,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    GGML_ASSERT(!ggml_vega_packed_any((const char *) tensor->data + offset, size) && "[VEGA] чтение переложенных весов");
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
@@ -2506,6 +2522,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
 static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    ggml_vega_packed_touch((const char *) tensor->data + offset, n_copies == 0 ? 0 : (n_copies - 1)*stride_tensor + size);
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
@@ -2527,6 +2544,8 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 }
 
 static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+    GGML_ASSERT(!ggml_vega_packed_any(src->data, ggml_nbytes(src)) && "[VEGA] чтение переложенных весов");
+    ggml_vega_packed_touch(dst->data, ggml_nbytes(dst));
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
 
@@ -2796,8 +2815,59 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+// [VEGA] пооперационный профиль (GGML_CUDA_OP_PROF=1): суммарное время и число узлов по форме
+static bool ggml_cuda_op_prof_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_OP_PROF");
+    return enabled;
+}
+
+struct ggml_cuda_op_prof_entry {
+    double ms    = 0.0;
+    int    count = 0;
+};
+
+static std::string ggml_cuda_op_prof_key(const ggml_tensor * node, int fused) {
+    char buf[256];
+    std::string key = ggml_op_desc(node);
+    for (int j = 0; j < 2; ++j) {
+        const ggml_tensor * src = node->src[j];
+        if (src != nullptr) {
+            snprintf(buf, sizeof(buf), " | %s [%lld,%lld,%lld,%lld]", ggml_type_name(src->type),
+                     (long long) src->ne[0], (long long) src->ne[1], (long long) src->ne[2], (long long) src->ne[3]);
+            key += buf;
+        }
+    }
+    if (fused > 0) {
+        key += " +fused " + std::to_string(fused);
+    }
+    return key;
+}
+
+static void ggml_cuda_op_prof_print(const std::map<std::string, ggml_cuda_op_prof_entry> & prof) {
+    if (prof.empty()) {
+        return;
+    }
+    std::vector<std::pair<std::string, ggml_cuda_op_prof_entry>> rows(prof.begin(), prof.end());
+    std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & b) { return a.second.ms > b.second.ms; });
+    double total = 0.0;
+    int    count = 0;
+    for (const auto & r : rows) {
+        total += r.second.ms;
+        count += r.second.count;
+    }
+    fprintf(stderr, "[VEGA] профиль графа: мс всего | число | операция\n");
+    for (size_t i = 0; i < rows.size() && i < 40; ++i) {
+        fprintf(stderr, "[VEGA] %10.1f | %5d | %s\n", rows[i].second.ms, rows[i].second.count, rows[i].first.c_str());
+    }
+    fprintf(stderr, "[VEGA] сумма: %.1f мс, узлов %d, разных ключей %zu\n", total, count, rows.size());
+    fflush(stderr);
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
+
+    const bool op_prof = ggml_cuda_op_prof_enabled();
+    std::map<std::string, ggml_cuda_op_prof_entry> prof;
 
     // flag used to determine whether it is an integrated_gpu
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
@@ -2954,6 +3024,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
+                int64_t prof_start = 0;
+                if (op_prof) {
+                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+                    prof_start = ggml_time_us();
+                }
+                const auto prof_end = [&](int fused) {
+                    if (op_prof) {
+                        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+                        auto & e = prof[ggml_cuda_op_prof_key(node, fused)];
+                        e.ms += (ggml_time_us() - prof_start)/1000.0;
+                        e.count++;
+                    }
+                };
+
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 // only the first node of a fused group can join
@@ -2968,6 +3052,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             nodes_to_skip + 1, ggml_op_name(node->op), node->name,
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
+                    prof_end(nodes_to_skip);
                     i += nodes_to_skip;
                     continue;
                 }
@@ -2993,6 +3078,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                prof_end(0);
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
@@ -3000,6 +3086,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
+            ggml_cuda_op_prof_print(prof);
         }
 
 #ifdef USE_CUDA_GRAPH
@@ -3073,7 +3160,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    // [VEGA] профиль синхронизирует поток после каждого узла, с записью графа это несовместимо
+    if (graph->is_enabled() && !ggml_cuda_op_prof_enabled()) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);

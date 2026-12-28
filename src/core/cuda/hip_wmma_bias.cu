@@ -132,9 +132,12 @@ namespace sd_hip {
             const float inv = rsqrtf(__fadd_rn(__fdiv_rn(sum, float(k)), eps));
             using Short4    = short __attribute__((ext_vector_type(projection_vector)));
             Short4 result;
+            // ROCm 6.3.4: HIP_vector_type<float,4> не имеет operator[], обращаемся через .x/.y/.z/.w
+            const float vv[4] = {v.x, v.y, v.z, v.w};
+            const float ww[4] = {w.x, w.y, w.z, w.w};
 #pragma unroll
             for (int j = 0; j < projection_vector; j++) {
-                float t = __fmul_rn(__fmul_rn(inv, v[j]), w[j]);
+                float t = __fmul_rn(__fmul_rn(inv, vv[j]), ww[j]);
                 // A mixed-precision FMA would skip the FP32 rounding before conversion.
                 asm("" : "+v"(t));
                 result[j] = encode<fp16>(t);
