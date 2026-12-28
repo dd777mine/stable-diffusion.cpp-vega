@@ -30,6 +30,30 @@ The first request after start takes about 28 s, because the model is loaded and 
 
 GPU memory in use while serving 512x512: about 3.7 GB (system RAM, as on any APU).
 
+## A local asset pipeline
+
+At this speed an old mini PC or laptop becomes a free, private image generator that runs in the background: no cloud, no per-picture price,
+no discrete GPU. We use it over HTTP from scripts, a chat bot and coding agents for:
+
+- **textures**: fabric, leather, wood, metal; a small script then blends the edges so that they tile;
+- **textures for a specific 3D model**: a script draws the UV layout as flat coloured shapes, and FLUX paints over it in edit mode.
+  This worked for a dress and a pair of shoes;
+- **accessories, icons and sprites** on a plain background, which a script then makes transparent;
+- **references and concepts**, including a character from several sides, one edit per view;
+- **photo edits** by text.
+
+| Job | Time |
+|---|---:|
+| Texture, 512x512 | 19–20 s |
+| Strip, 768x256 | 22–26 s |
+| Portrait picture, 512x768 | 26–32 s |
+| Edit, 384x768 | about 42 s |
+| UV layout painting, 624x624 | 57–61 s |
+
+That is roughly 180 textures an hour at 512x512 (calculated from the time per picture). The helper scripts mentioned above are not part of this repository.
+
+Good to know: patterns do not line up across UV seams by themselves, and lettering is better added afterwards in code.
+
 ## What is different
 
 - **FLUX.2 blocks as fused kernels.** Matrix multiplication, norm, rotary embedding, SwiGLU, gate and residual are done in a few passes
