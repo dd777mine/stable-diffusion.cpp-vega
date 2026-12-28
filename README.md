@@ -50,7 +50,10 @@ no discrete GPU. We use it over HTTP from scripts, a chat bot and coding agents 
 | Edit, 384x768 | about 42 s |
 | UV layout painting, 624x624 | 57–61 s |
 
-That is roughly 180 textures an hour at 512x512 (calculated from the time per picture). The helper scripts mentioned above are not part of this repository.
+That is roughly 180 textures an hour at 512x512 (calculated from the time per picture).
+
+The scripts for this are in `scripts/vega/`: `flux.py` (pictures, edits, seamless tiles, transparent cutouts) and `uv.py` (UV layouts).
+How to use them: [Pictures and textures from scripts](docs/vega-textures.md).
 
 Good to know: patterns do not line up across UV seams by themselves, and lettering is better added afterwards in code.
 
@@ -73,7 +76,7 @@ difference between the kernels being on and off.
 - The kernels cover **FLUX.2 klein 4B** and **Qwen3-4B** in Q2_K, Q3_K and Q4_K. Any other model runs on the regular upstream path.
 - LoRA and HIP graphs have not been tested with the kernels. Keep `GGML_CUDA_DISABLE_GRAPHS=1`.
 - Decoding became slower (1.7 s instead of 1.0 s) because of the FP16 crash fix.
-- Comments and messages in the new code are in Russian.
+- Comments and messages in the kernel code are in Russian.
 
 ## Build
 
@@ -149,6 +152,7 @@ With short prompts small faces often come out blurry; more steps did not help in
 - `src/core/cuda/vega/` — kernels and the assembly generators (`gen_gemm.py`, `gen_attn.py`)
 - `src/core/cuda/vega_flux.cu`, `vega_qwen.cu` — launching the kernels
 - `src/core/vega_flux_ops.*`, `vega_qwen_ops.*` — the fused graph operations
+- `scripts/vega/` — the picture and texture scripts
 - `ggml/src/ggml-cuda/vega-packed.*`, `mm.cu` — tracking of rearranged weights and the crash fixes
 
 The first commit is the untouched upstream snapshot, so `git diff` against it shows every change.
