@@ -1,0 +1,172 @@
+#version 450
+
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "convrot_layout.h"
+
+layout(local_size_x = ROT_THREADS, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform parameter {
+    uint k;
+    uint rows;
+#ifdef FUSED
+    float scale, bias;
+#endif
+}
+p;
+layout(binding = 0, std430) readonly buffer A {
+    float data_a[];
+};
+layout(binding = 1, std430) writeonly buffer D {
+    int8_t data_d[];
+};
+layout(binding = 2, std430) writeonly buffer S {
+    float data_s[];
+};
+#ifdef FUSED
+layout(constant_id = 1) const uint ACTIVATION = 0;
+layout(constant_id = 2) const uint PAIR       = 0;
+layout(constant_id = 3) const bool ROTATE     = true;
+layout(binding = 3, std430) readonly buffer B {
+    float data_b[];
+};
+shared float scaled_up[ROT_THREADS];
+const float SITU_GATE_LIMIT     = 4.0;
+const float SITU_UP_LIMIT       = 25.0;
+const float GELU_SQRT_2_OVER_PI = 0.7978845608028654;
+const float GELU_CUBIC          = 0.044715;
+
+// Match ggml Vulkan unary and GLU expressions before computing the row maximum.
+float activate(uint row, uint col) {
+    const uint base = row * (PAIR == ROT_SEPARATE ? p.k : 2 * p.k) + col;
+    const float x   = data_a[base + (PAIR == ROT_UP_FIRST ? p.k : 0)];
+    if (ACTIVATION == ROT_SCALE)
+        return x * p.scale + p.bias;
+    if (ACTIVATION == ROT_GELU) {
+        const float t = GELU_SQRT_2_OVER_PI * x * (1.0 + GELU_CUBIC * x * x);
+        return 0.5 * x * (2.0 - 2.0 / (exp(2.0 * t) + 1.0));
+    }
+    const float up = data_b[base + (PAIR == ROT_GATE_FIRST ? p.k : 0)];
+    if (ACTIVATION == ROT_SITU) {
+        precise float gate      = (1.0 - 2.0 / (exp(2.0 * (x * (1.0 / SITU_GATE_LIMIT))) + 1.0)) * SITU_GATE_LIMIT;
+        precise float activated = gate * (1.0 / (1.0 + exp(-x)));
+        // Keep the same rounding boundary as the native SiTU shader.
+        scaled_up[gl_LocalInvocationIndex] = up * (1.0 / SITU_UP_LIMIT);
+        memoryBarrierShared();
+        precise float capped = (1.0 - 2.0 / (exp(2.0 * scaled_up[gl_LocalInvocationIndex]) + 1.0)) * SITU_UP_LIMIT;
+        return activated * capped;
+    }
+    precise float activated = (ACTIVATION == ROT_SIGMOID ? 1.0 : x) / (1.0 + exp(-x)) * up;
+    return activated;
+}
+#else
+const bool ROTATE = true;
+#endif
+shared float maxima[ROT_WAVES];
+#if defined(SINGLE_PASS) || defined(FUSED)
+layout(constant_id = 0) const uint K = 4096;
+#endif
+
+vec4 rotate(float a, float b, float c, float d) {
+    precise vec4 r = vec4(a + b + c - d, a + b - c + d,
+                          a - b + c + d, -a + b + c + d);
+    return r;
+}
+
+void transform_group(uint row, uint group, out float v[ROT_LANE_VALUES]) {
+    const uint lane = gl_SubgroupInvocationID;
+    [[unroll]] for (uint j = 0; j < ROT_LANE_VALUES; ++j) {
+        const uint col = group * ROT_GROUP + lane + j * ROT_LANES;
+#ifdef FUSED
+        const float value = activate(row, col);
+#else
+        const float value = data_a[row * p.k + col];
+#endif
+        v[j] = ROTATE ? value * (ROT_NORMALIZATION) : value;
+    }
+    if (!ROTATE)
+        return;
+    [[unroll]] for (uint stride = 1; stride <= ROT_RADIX; stride *= ROT_RADIX) {
+        const uint first = lane & ~(3u * stride);
+        [[unroll]] for (uint j = 0; j < ROT_LANE_VALUES; ++j) {
+            vec4 r = rotate(subgroupShuffle(v[j], first), subgroupShuffle(v[j], first + stride),
+                            subgroupShuffle(v[j], first + 2 * stride), subgroupShuffle(v[j], first + 3 * stride));
+            v[j]   = r[(lane / stride) & 3u];
+        }
+    }
+    [[unroll]] for (uint j = 0; j < ROT_LANE_VALUES; j += 2) {
+        vec4 r   = rotate(subgroupShuffle(v[j], lane % (ROT_LANES / 2)), subgroupShuffle(v[j], (lane % (ROT_LANES / 2)) + ROT_LANES / 2),
+                          subgroupShuffle(v[j + 1], lane % (ROT_LANES / 2)), subgroupShuffle(v[j + 1], (lane % (ROT_LANES / 2)) + ROT_LANES / 2));
+        v[j]     = r[lane / (ROT_LANES / 2)];
+        v[j + 1] = r[2 + lane / (ROT_LANES / 2)];
+    }
+    [[unroll]] for (uint j = 0; j < 2; ++j) {
+        vec4 r   = rotate(v[j], v[j + 2], v[j + 4], v[j + 6]);
+        v[j]     = r.x;
+        v[j + 2] = r.y;
+        v[j + 4] = r.z;
+        v[j + 6] = r.w;
+    }
+}
+
+void main() {
+    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x) {
+        float local_max = 0.0;
+#ifdef SINGLE_PASS
+        float values[((K + ROT_PASS - 1) / ROT_PASS) * ROT_LANE_VALUES];
+        [[unroll]] for (uint g = 0; g < (K + ROT_PASS - 1) / ROT_PASS; ++g) {
+            if (gl_SubgroupID + g * ROT_WAVES >= K / ROT_GROUP)
+                continue;
+            float v[ROT_LANE_VALUES];
+            transform_group(row, gl_SubgroupID + g * ROT_WAVES, v);
+            [[unroll]] for (uint j = 0; j < ROT_LANE_VALUES; ++j) {
+                values[g * ROT_LANE_VALUES + j] = v[j];
+                local_max                       = max(local_max, abs(v[j]));
+            }
+        }
+#else
+        for (uint group = gl_SubgroupID; group < p.k / ROT_GROUP; group += ROT_WAVES) {
+            float v[ROT_LANE_VALUES];
+            transform_group(row, group, v);
+            [[unroll]] for (uint j = 0; j < ROT_LANE_VALUES; ++j)
+                local_max = max(local_max, abs(v[j]));
+        }
+#endif
+        local_max = subgroupMax(local_max);
+        if (gl_SubgroupInvocationID == 0)
+            maxima[gl_SubgroupID] = local_max;
+        barrier();
+        if (gl_LocalInvocationID.x == 0) {
+            float row_max = 0.0;
+            for (uint j = 0; j < ROT_WAVES; ++j)
+                row_max = max(row_max, maxima[j]);
+            maxima[0]   = row_max;
+            data_s[row] = row_max / float(I8_PEAK);
+        }
+        barrier();
+        const float row_scale = maxima[0] / float(I8_PEAK);
+        const float inv_scale = row_scale == 0.0 ? 0.0 : 1.0 / row_scale;
+#ifdef SINGLE_PASS
+        [[unroll]] for (uint g = 0; g < (K + ROT_PASS - 1) / ROT_PASS; ++g) {
+            if (gl_SubgroupID + g * ROT_WAVES >= K / ROT_GROUP)
+                continue;
+            [[unroll]] for (uint j = 0; j < ROT_LANE_VALUES; ++j) {
+                data_d[row * p.k + (gl_SubgroupID + g * ROT_WAVES) * ROT_GROUP + gl_SubgroupInvocationID + j * ROT_LANES] = int8_t(clamp(int(roundEven(values[g * ROT_LANE_VALUES + j] * inv_scale)), -I8_PEAK, I8_PEAK));
+            }
+        }
+#else
+        for (uint group = gl_SubgroupID; group < p.k / ROT_GROUP; group += ROT_WAVES) {
+            float v[ROT_LANE_VALUES];
+            transform_group(row, group, v);
+            [[unroll]] for (uint j = 0; j < ROT_LANE_VALUES; ++j) {
+                data_d[row * p.k + group * ROT_GROUP + gl_SubgroupInvocationID + j * ROT_LANES] = int8_t(clamp(int(roundEven(v[j] * inv_scale)), -I8_PEAK, I8_PEAK));
+            }
+        }
+#endif
+        barrier();
+    }
+}
